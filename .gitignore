@@ -1,0 +1,20 @@
+# secrets -- real credentials live here locally, never committed
+.env
+
+# model weights -- large binaries, regenerate with:
+#   yolo export model=yolov8n.pt format=onnx imgsz=256
+*.onnx
+*.pt
+
+# build/debug artifacts from this session
+*.log
+core_install*.log
+retry_core_install.sh
+
+# python
+__pycache__/
+*.pyc
+
+# editor/OS cruft
+.DS_Store
+Thumbs.db
