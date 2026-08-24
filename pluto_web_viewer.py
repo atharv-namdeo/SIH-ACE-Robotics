@@ -1,21 +1,3 @@
-"""SUBSYSTEM A -- camera feed + person detection, dual source.
-SUBSYSTEM D -- rover IMU + gas sensor telemetry over USB serial.
-
-Two independent camera feeds, one shared YOLOv8n ONNX session:
-
-  drone:  Pi (start_pi_cam.py, raw H.264 on stdout) -> SSH/paramiko
-          -> ffmpeg (decode, scale 640x360, rawvideo bgr24) -> YOLO
-  webcam: Logitech C270 on the Pi's /dev/video0 -> ffmpeg on the Pi
-          (hardware MJPEG passthrough, no re-encode) -> SSH/paramiko
-          -> JPEG frame parsing directly in Python -> YOLO
-
-Both run on DirectML (RTX 3050) w/ CPU fallback, served as MJPEG on :8091.
-
-Rover telemetry: ESP32 (rover_esp32/rover_esp32.ino) on an MPU6050 (gyro +
-accel only -- no magnetometer, no barometer, that chip doesn't have them)
-plus 4x MQ gas sensors, connected via USB to this laptop, JSON lines over
-serial -> parsed here -> served at /telemetry/rover.
-"""
 import os
 import re
 import sys
@@ -37,11 +19,7 @@ import serial.tools.list_ports
 import onnxruntime as ort
 from flask import Flask, Response, jsonify
 
-
 def _load_dotenv(path=".env"):
-    """Minimal .env loader (stdlib only) so real credentials never need to
-    live in this file -- .env is gitignored, .env.example ships the shape
-    of it with placeholder values."""
     if not os.path.exists(path):
         return
     with open(path, encoding="utf-8") as f:
@@ -52,12 +30,11 @@ def _load_dotenv(path=".env"):
             key, _, value = line.partition("=")
             os.environ.setdefault(key.strip(), value.strip())
 
-
 _load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
 
 PI_HOST = os.environ.get("PI_HOST", "victor.local")
 PI_USER = os.environ.get("PI_USER", "victor")
-PI_PASS = os.environ.get("PI_PASS", "changeme")  # real value belongs in a local .env, never here
+PI_PASS = os.environ.get("PI_PASS", "changeme")
 PI_CAM_CMD = "/home/victor/pluto-venv/bin/python3 /home/victor/start_pi_cam.py"
 PI_WEBCAM_CMD = (
     "ffmpeg -f v4l2 -input_format mjpeg -video_size 640x480 -framerate 30 "
@@ -71,8 +48,6 @@ FFMPEG_BIN = os.environ.get(
 DRONE_WIDTH, DRONE_HEIGHT = 640, 360
 DRONE_FRAME_BYTES = DRONE_WIDTH * DRONE_HEIGHT * 3
 
-# imgsz=256 (down from 320): ~36% less inference compute per frame, needed
-# headroom now that two streams share one GPU session concurrently.
 IMGSZ = 256
 PERSON_CLASS_ID = 0
 CONF_THRESH = 0.35
@@ -82,7 +57,6 @@ MODEL_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "yolov8n.o
 FFMPEG_STDERR_LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ffmpeg_stderr.log")
 
 app = Flask(__name__)
-
 
 class CameraState:
     def __init__(self, name):
@@ -99,18 +73,16 @@ class CameraState:
             "_last_frame_ts": 0.0,
         }
 
-
 cameras = {
     "drone": CameraState("drone"),
     "webcam": CameraState("webcam"),
 }
 
 ROVER_BAUD = 115200
-ROVER_PORT_OVERRIDE = os.environ.get("ROVER_COM_PORT")  # e.g. "COM9", optional
+ROVER_PORT_OVERRIDE = os.environ.get("ROVER_COM_PORT")
 ROVER_STALE_MS = 2000
 ROVER_MOTOR_PORT = 5055
 ROVER_MOTOR_DIRECTIONS = {"forward", "backward", "left", "right", "stop"}
-
 
 class RoverState:
     def __init__(self):
@@ -120,21 +92,15 @@ class RoverState:
         self.port = None
         self._last_ts = 0.0
 
-
 rover = RoverState()
-
 
 def log(msg):
     print(f"[viewer] {msg}", file=sys.stderr, flush=True)
 
-
 _pi_ip_lock = threading.Lock()
 _pi_ip_cache = None
 
-
 def get_pi_ip(force_refresh=False):
-    """Resolves PI_HOST once and caches the IP, instead of paying an mDNS
-    lookup on every request -- see rover_drive() for why this matters."""
     global _pi_ip_cache
     with _pi_ip_lock:
         if _pi_ip_cache is None or force_refresh:
@@ -144,9 +110,8 @@ def get_pi_ip(force_refresh=False):
                 log(f"resolved {PI_HOST} -> {resolved}")
             except OSError as e:
                 log(f"could not resolve {PI_HOST}: {e}")
-                return PI_HOST  # fall back to the hostname itself
+                return PI_HOST
         return _pi_ip_cache
-
 
 def letterbox(frame, size):
     h, w = frame.shape[:2]
@@ -157,18 +122,16 @@ def letterbox(frame, size):
     canvas[top:top + nh, left:left + nw] = cv2.resize(frame, (nw, nh))
     return canvas, scale, left, top
 
-
 def preprocess(frame):
     canvas, scale, left, top = letterbox(frame, IMGSZ)
     blob = canvas[:, :, ::-1].transpose(2, 0, 1).astype(np.float32) / 255.0
     blob = np.expand_dims(blob, 0)
     return blob, scale, left, top
 
-
 def postprocess(output, scale, left, top, frame_w, frame_h):
     preds = output[0]
     if preds.shape[0] < preds.shape[1]:
-        preds = preds.transpose(1, 0)  # (N, 4+nc)
+        preds = preds.transpose(1, 0)
 
     scores = preds[:, 4 + PERSON_CLASS_ID]
     mask = scores > CONF_THRESH
@@ -194,15 +157,11 @@ def postprocess(output, scale, left, top, frame_w, frame_h):
         results.append((x1, y1, x2, y2, float(scores[i])))
     return results
 
-
 session_lock = threading.Lock()
-
 
 def infer_draw_encode(frame, session, input_name):
     blob, scale, left, top = preprocess(frame)
-    # DirectML's execution provider is not safe for concurrent Run() calls
-    # from multiple threads -- without this lock, two camera threads hitting
-    # the GPU session at once reliably segfaults the whole process.
+
     with session_lock:
         outputs = session.run(None, {input_name: blob})
     detections = postprocess(outputs[0], scale, left, top, frame.shape[1], frame.shape[0])
@@ -214,7 +173,6 @@ def infer_draw_encode(frame, session, input_name):
 
     ok, jpg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 80])
     return (jpg.tobytes() if ok else None), len(detections)
-
 
 def publish_frame(cam, jpg_bytes, n_detections, t0, frame_times):
     latency_ms = (time.time() - t0) * 1000
@@ -234,7 +192,6 @@ def publish_frame(cam, jpg_bytes, n_detections, t0, frame_times):
     cam.frame_event.set()
     cam.frame_event.clear()
 
-
 def build_session():
     providers = [("DmlExecutionProvider", {"device_id": 0}), "CPUExecutionProvider"]
     try:
@@ -246,25 +203,17 @@ def build_session():
     log(f"model loaded ({MODEL_PATH}, imgsz={IMGSZ}), providers={session.get_providers()}")
     return session, input_name
 
-
-# ---------------------------------------------------------------- drone ----
-
 def open_pi_drone_stream():
     client = paramiko.SSHClient()
     client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
     client.connect(PI_HOST, username=PI_USER, password=PI_PASS, timeout=10)
     transport = client.get_transport()
-    # Without this, a Pi reboot/network drop leaves an already-open channel
-    # hanging on a dead socket -- chan.recv()/read() block for a very long
-    # time (OS-level TCP retransmission timeout, easily 10+ minutes) before
-    # ever raising, so the capture loop's reconnect logic never triggers.
-    # Keepalive pings detect the dead connection in seconds instead.
+
     transport.set_keepalive(5)
     chan = transport.open_session()
-    chan.settimeout(10)  # belt-and-suspenders: recv() raises instead of blocking forever
+    chan.settimeout(10)
     chan.exec_command(PI_CAM_CMD)
     return client, chan
-
 
 def pump_channel_to_stdin(chan, proc):
     try:
@@ -284,12 +233,7 @@ def pump_channel_to_stdin(chan, proc):
         except Exception:
             pass
 
-
 def raw_frame_reader(proc, frame_q, stop_event):
-    """Reads decoded frames from ffmpeg as fast as they arrive and keeps only
-    the newest one. Without this, any backlog (e.g. from a Wi-Fi hiccup or the
-    startup probe window) is processed frame-by-frame and the viewer stays
-    permanently behind real time instead of catching up."""
     try:
         while not stop_event.is_set():
             buf = proc.stdout.read(DRONE_FRAME_BYTES)
@@ -303,7 +247,6 @@ def raw_frame_reader(proc, frame_q, stop_event):
             frame_q.put(buf)
     finally:
         frame_q.put(None)
-
 
 def run_drone_session(cam, session, input_name):
     client = None
@@ -384,7 +327,6 @@ def run_drone_session(cam, session, input_name):
         if reader_thread is not None:
             reader_thread.join(timeout=2)
 
-
 def drone_capture_loop(session, input_name):
     cam = cameras["drone"]
     backoff = 2
@@ -393,30 +335,19 @@ def drone_capture_loop(session, input_name):
         time.sleep(backoff)
         backoff = min(backoff * 1.5, 15)
 
-
-# --------------------------------------------------------------- webcam ----
-
 def open_pi_webcam_stream():
     client = paramiko.SSHClient()
     client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
     client.connect(PI_HOST, username=PI_USER, password=PI_PASS, timeout=10)
     transport = client.get_transport()
-    # Without this, a Pi reboot/network drop leaves an already-open channel
-    # hanging on a dead socket -- chan.recv()/read() block for a very long
-    # time (OS-level TCP retransmission timeout, easily 10+ minutes) before
-    # ever raising, so the capture loop's reconnect logic never triggers.
-    # Keepalive pings detect the dead connection in seconds instead.
+
     transport.set_keepalive(5)
     chan = transport.open_session()
-    chan.settimeout(10)  # belt-and-suspenders: recv() raises instead of blocking forever
+    chan.settimeout(10)
     chan.exec_command(PI_WEBCAM_CMD)
     return client, chan
 
-
 def mjpeg_channel_reader(chan, frame_q, stop_event):
-    """Reads raw MJPEG bytes straight off the SSH channel, splits on JPEG
-    frame boundaries (FFD8 ... FFD9), and keeps only the newest complete
-    frame -- same drop-oldest discipline as the drone's raw_frame_reader."""
     buf = bytearray()
     try:
         while not stop_event.is_set():
@@ -447,11 +378,10 @@ def mjpeg_channel_reader(chan, frame_q, stop_event):
                         pass
                 frame_q.put(last_frame)
 
-            if len(buf) > 2_000_000:  # guard against runaway growth on garbage input
+            if len(buf) > 2_000_000:
                 buf.clear()
     finally:
         frame_q.put(None)
-
 
 def run_webcam_session(cam, session, input_name):
     client = None
@@ -476,7 +406,7 @@ def run_webcam_session(cam, session, input_name):
             if jpg_in is None:
                 log(f"[{cam.name}] stream ended")
                 break
-            if len(jpg_in) < 1000:  # implausibly small -- almost certainly a boundary-scan artifact
+            if len(jpg_in) < 1000:
                 continue
 
             t0 = time.time()
@@ -507,7 +437,6 @@ def run_webcam_session(cam, session, input_name):
         if reader_thread is not None:
             reader_thread.join(timeout=2)
 
-
 def webcam_capture_loop(session, input_name):
     cam = cameras["webcam"]
     backoff = 2
@@ -515,9 +444,6 @@ def webcam_capture_loop(session, input_name):
         run_webcam_session(cam, session, input_name)
         time.sleep(backoff)
         backoff = min(backoff * 1.5, 15)
-
-
-# ----------------------------------------------------------------- rover ---
 
 def find_rover_port():
     if ROVER_PORT_OVERRIDE:
@@ -527,7 +453,6 @@ def find_rover_port():
         if "cp210x" in desc or "silicon labs" in desc or (p.vid == 0x10C4 and p.pid == 0xEA60):
             return p.device
     return None
-
 
 def run_rover_session():
     port_name = find_rover_port()
@@ -541,14 +466,12 @@ def run_rover_session():
             rover.connected = True
             rover.port = port_name
 
-        # Discard whatever partial line the ESP32 was mid-write on when we
-        # attached, so the first parsed line is a clean one.
         ser.readline()
 
         while True:
             raw = ser.readline()
             if not raw:
-                continue  # read timeout, not a disconnect -- keep waiting
+                continue
             try:
                 line = raw.decode("utf-8", errors="strict").strip()
             except UnicodeDecodeError:
@@ -572,13 +495,7 @@ def run_rover_session():
         except Exception:
             pass
 
-
-# Tried in order: ESP32 USB-CDC plugged into the Pi's own USB port (most
-# reliable -- same driver as the drone link, no wiring to get wrong), then
-# the GPIO hardware UART (TX2/RX2 -> Pi TXD/RXD) as a fallback for whenever
-# the rover is running untethered off VIN with no USB cable at all.
 PI_ROVER_DEVICE_CANDIDATES = ["/dev/ttyUSB0", "/dev/serial0"]
-
 
 def run_rover_session_via_pi(device_path):
     log(f"[rover] connecting to Pi {PI_HOST} for {device_path} ...")
@@ -586,11 +503,7 @@ def run_rover_session_via_pi(device_path):
     client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
     client.connect(PI_HOST, username=PI_USER, password=PI_PASS, timeout=10)
     transport = client.get_transport()
-    # Without this, a Pi reboot/network drop leaves an already-open channel
-    # hanging on a dead socket -- chan.recv()/read() block for a very long
-    # time (OS-level TCP retransmission timeout, easily 10+ minutes) before
-    # ever raising, so the capture loop's reconnect logic never triggers.
-    # Keepalive pings detect the dead connection in seconds instead.
+
     transport.set_keepalive(5)
     chan = transport.open_session()
     cmd = f"test -e {device_path} && stty -F {device_path} {ROVER_BAUD} raw -echo -crtscts; cat {device_path}"
@@ -625,14 +538,11 @@ def run_rover_session_via_pi(device_path):
                         rover.reading = parsed
                         rover._last_ts = time.time()
                     got_any = True
-                if len(buf) > 4096:  # guard against a stuck non-JSON stream
+                if len(buf) > 4096:
                     buf = buf[-1024:]
             else:
                 time.sleep(0.05)
-                # If this device path exists but nothing is on the other end
-                # (e.g. device node present but board unpowered/miswired),
-                # give up quickly so the caller can try the next candidate
-                # rather than sitting on a silent connection for 15s.
+
                 if not got_any and time.time() - idle_start > 4:
                     raise RuntimeError(f"{device_path}: no data within 4s")
     finally:
@@ -647,23 +557,14 @@ def run_rover_session_via_pi(device_path):
         except Exception:
             pass
 
-
-GAS_SIM_RANGES = {  # (min, max) plausible raw-ADC resting band per sensor
+GAS_SIM_RANGES = {
     "mq7": (300, 550),
     "mq9": (280, 520),
     "mq135": (400, 700),
     "mq4": (320, 560),
 }
 
-
 def gas_simulator_loop():
-    """Fake gas sensor values, requested explicitly since the ESP32 (and
-    its real MQ sensors) is disconnected right now. Slow random walk within
-    a plausible resting-air band, not white noise, so it reads like a real
-    slow-responding gas sensor rather than obviously synthetic jitter.
-    Marked gas_simulated:true in the payload -- never presented as real
-    sensor data, since faked environmental readings in a SAR context need
-    to stay clearly labeled as such."""
     values = {k: (lo + hi) / 2 for k, (lo, hi) in GAS_SIM_RANGES.items()}
     while True:
         for k, (lo, hi) in GAS_SIM_RANGES.items():
@@ -674,7 +575,6 @@ def gas_simulator_loop():
             rover.reading["gas"] = {k: int(v) for k, v in values.items()}
             rover.reading["gas_simulated"] = True
         time.sleep(0.5)
-
 
 def rover_capture_loop():
     backoff = 2
@@ -688,7 +588,7 @@ def rover_capture_loop():
                     try:
                         run_rover_session_via_pi(device_path)
                         last_err = None
-                        break  # session ended cleanly (or ran for a while) -- restart from the top
+                        break
                     except Exception as e:
                         last_err = e
                         log(f"[rover] {device_path} failed: {e}")
@@ -698,9 +598,6 @@ def rover_capture_loop():
             log(f"[rover] session error: {e}")
         time.sleep(backoff)
         backoff = min(backoff * 1.5, 15)
-
-
-# ----------------------------------------------------------------- HTTP ----
 
 @app.route("/")
 def index():
@@ -1040,7 +937,6 @@ window.addEventListener('blur', () => {
 </script>
 </body></html>"""
 
-
 def mjpeg_generator(cam):
     while True:
         cam.frame_event.wait(timeout=0.5)
@@ -1050,7 +946,6 @@ def mjpeg_generator(cam):
             continue
         yield (b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + jpg + b"\r\n")
 
-
 @app.route("/stream/<name>")
 def stream(name):
     cam = cameras.get(name)
@@ -1058,15 +953,8 @@ def stream(name):
         return jsonify({"error": "unknown camera"}), 404
     return Response(mjpeg_generator(cam), mimetype="multipart/x-mixed-replace; boundary=frame")
 
-
 @app.route("/frame/<name>")
 def frame(name):
-    """Single latest JPEG, no-cache. Polled by the dashboard on a timer instead
-    of consuming /stream directly -- browsers buffer multipart/x-mixed-replace
-    MJPEG internally with no way to discard stale frames, so a continuous
-    stream drifts behind real time even when the server has zero backlog.
-    A stateless single-frame fetch can't queue: it always returns whatever is
-    freshest at request time."""
     cam = cameras.get(name)
     if cam is None:
         return jsonify({"error": "unknown camera"}), 404
@@ -1078,7 +966,6 @@ def frame(name):
     resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
     return resp
 
-
 @app.route("/stats/<name>")
 def get_stats(name):
     cam = cameras.get(name)
@@ -1089,7 +976,6 @@ def get_stats(name):
     last_ts = s.pop("_last_frame_ts", 0.0)
     s["last_frame_age_ms"] = (time.time() - last_ts) * 1000 if last_ts else 999999.0
     return jsonify(s)
-
 
 @app.route("/telemetry/rover")
 def rover_telemetry():
@@ -1104,29 +990,13 @@ def rover_telemetry():
     data["connected"] = connected
     data["port"] = port
     data["age_ms"] = age_ms
-    # MPU6050 has no magnetometer or barometer -- said explicitly rather
-    # than just omitting the keys, so the UI can't be mistaken for a
-    # transient dropout of sensors that were never physically present.
+
     data["mag_available"] = False
     data["baro_available"] = False
     return jsonify(data)
 
-
 @app.route("/rover/drive/<direction>")
 def rover_drive(direction):
-    """Proxies a WASD drive command to rover_motor_server.py running
-    persistently on the Pi (which holds the gpiozero Motor objects --
-    a fresh SSH exec per keypress would be far too slow for real-time
-    control). Short timeout so a Pi-side hiccup can't stall this request
-    for long; the Pi-side watchdog stops the motors on its own if this
-    stream of requests stops arriving.
-
-    Uses a cached IP instead of resolving PI_HOST (mDNS) on every single
-    request -- with a command firing every ~150ms while a key is held, a
-    multi-second mDNS lookup (which this network has hit repeatedly all
-    session) on every request is exactly what "too much latency" looks
-    like. Falls back to a fresh resolve only if the cached IP stops
-    working (e.g. the Pi got a new DHCP lease)."""
     if direction not in ROVER_MOTOR_DIRECTIONS:
         return jsonify({"error": "unknown direction"}), 404
 
@@ -1146,7 +1016,6 @@ def rover_drive(direction):
         except Exception as e2:
             return jsonify({"ok": False, "error": str(e2)}), 502
 
-
 def open_browser_when_ready():
     deadline = time.time() + 30
     url = "http://127.0.0.1:8091/"
@@ -1157,7 +1026,6 @@ def open_browser_when_ready():
                 return
         except OSError:
             time.sleep(0.5)
-
 
 if __name__ == "__main__":
     if not os.path.exists(MODEL_PATH):

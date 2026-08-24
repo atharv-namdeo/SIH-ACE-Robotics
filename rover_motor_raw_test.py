@@ -1,9 +1,4 @@
-#!/usr/bin/env python3
-"""Raw GPIO test for the 'idle' motor (Motor B: IN3=5, IN4=6, ENB=19),
-bypassing gpiozero's Motor class entirely -- just hard digital HIGH/LOW,
-no PWM, full power, held for 5s. If this produces zero movement, the fault
-is downstream of the Pi (wiring to the L298N, L298N to motor, or the motor
-itself), not the Motor abstraction or GPIO pin selection."""
+
 import time
 from gpiozero import DigitalOutputDevice
 

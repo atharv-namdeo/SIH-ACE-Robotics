@@ -1,17 +1,4 @@
-#!/usr/bin/env python3
-"""Tiny HTTP motor control server for manual (WASD) driving.
 
-Runs persistently on the Pi so the gpiozero Motor objects stay alive
-between requests -- a fresh SSH exec per keypress would be far too slow
-for real-time control. Listens on :5055.
-
-  GET /drive/<direction>   direction in forward|backward|left|right|stop
-
-Includes a watchdog: if no request arrives for 600ms, motors auto-stop.
-This is the safety net for "browser tab closed / network dropped while a
-key was held" -- the frontend re-sends the held direction every ~150ms,
-so the watchdog only ever fires when that stream actually stops.
-"""
 import time
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -20,8 +7,8 @@ from gpiozero import Motor
 SPEED = 0.8
 WATCHDOG_TIMEOUT_S = 0.6
 
-left = Motor(forward=23, backward=24, enable=18)  # IN1, IN2, ENA
-right = Motor(forward=5, backward=6, enable=19)   # IN3, IN4, ENB (moved off 25/26/13 to rule out a Pi-side GPIO fault)
+left = Motor(forward=23, backward=24, enable=18)
+right = Motor(forward=5, backward=6, enable=19)
 
 state_lock = threading.Lock()
 last_command_ts = time.time()
@@ -35,14 +22,12 @@ DIRECTIONS = {
     "stop": lambda: (left.stop(), right.stop()),
 }
 
-
 def apply(direction):
     global current_direction, last_command_ts
     DIRECTIONS[direction]()
     with state_lock:
         current_direction = direction
         last_command_ts = time.time()
-
 
 def watchdog_loop():
     while True:
@@ -54,7 +39,6 @@ def watchdog_loop():
             print("[motor-server] watchdog: no command in "
                   f"{WATCHDOG_TIMEOUT_S}s, stopping", flush=True)
             apply("stop")
-
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
@@ -73,8 +57,7 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
 
     def log_message(self, fmt, *args):
-        pass  # keep quiet -- one request per ~150ms while driving
-
+        pass
 
 if __name__ == "__main__":
     threading.Thread(target=watchdog_loop, daemon=True).start()
