@@ -1,0 +1,12 @@
+[Unit]
+Description=Recover USB webcam if uvcvideo probe failed at boot
+After=multi-user.target
+Wants=multi-user.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /home/PI_USERNAME/fix_webcam.sh
+RemainAfterExit=no
+
+[Install]
+WantedBy=multi-user.target

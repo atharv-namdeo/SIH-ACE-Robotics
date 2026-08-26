@@ -1,6 +1,8 @@
 .env
 *.onnx
+!yolov8n_640.onnx
 *.pt
+start_dashboard.bat
 *.log
 core_install*.log
 retry_core_install.sh
