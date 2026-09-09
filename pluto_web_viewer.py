@@ -17,9 +17,25 @@ import paramiko
 import serial
 import serial.tools.list_ports
 import onnxruntime as ort
-from flask import Flask, Response, jsonify
+from flask import Flask, Response, jsonify, request
 
-def _load_dotenv(path=".env"):
+def app_dir():
+    # Directory the exe/script lives in. Used for files that must stay
+    # external and user-editable across rebuilds (.env, logs) rather than
+    # baked into the frozen bundle.
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(sys.executable)
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def resource_path(name):
+    # Directory bundled resources (model, ffmpeg) are extracted to when
+    # frozen by PyInstaller; falls back to app_dir() for `python x.py` runs.
+    base = getattr(sys, "_MEIPASS", app_dir())
+    return os.path.join(base, name)
+
+
+def _load_dotenv(path):
     if not os.path.exists(path):
         return
     with open(path, encoding="utf-8") as f:
@@ -30,7 +46,7 @@ def _load_dotenv(path=".env"):
             key, _, value = line.partition("=")
             os.environ.setdefault(key.strip(), value.strip())
 
-_load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
+_load_dotenv(os.path.join(app_dir(), ".env"))
 
 PI_HOST = os.environ.get("PI_HOST", "victor.local")
 PI_USER = os.environ.get("PI_USER", "victor")
@@ -41,10 +57,11 @@ PI_WEBCAM_CMD = (
     "-i /dev/video0 -f mjpeg -q:v 5 -"
 )
 
-FFMPEG_BIN = os.environ.get(
-    "FFMPEG_BIN",
-    r"C:\Users\Atharv\AppData\Local\Microsoft\WinGet\Packages\Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe\ffmpeg-9.0-full_build\bin\ffmpeg.exe",
+_bundled_ffmpeg = resource_path("ffmpeg.exe")
+_ffmpeg_default = _bundled_ffmpeg if os.path.exists(_bundled_ffmpeg) else (
+    r"C:\Users\Atharv\AppData\Local\Microsoft\WinGet\Packages\Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe\ffmpeg-9.0-full_build\bin\ffmpeg.exe"
 )
+FFMPEG_BIN = os.environ.get("FFMPEG_BIN", _ffmpeg_default)
 DRONE_WIDTH, DRONE_HEIGHT = 640, 360
 DRONE_FRAME_BYTES = DRONE_WIDTH * DRONE_HEIGHT * 3
 
@@ -53,8 +70,8 @@ PERSON_CLASS_ID = 0
 CONF_THRESH = 0.15
 IOU_THRESH = 0.45
 
-MODEL_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "yolov8n_640.onnx")
-FFMPEG_STDERR_LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ffmpeg_stderr.log")
+MODEL_PATH = resource_path("yolov8n_640.onnx")
+FFMPEG_STDERR_LOG = os.path.join(app_dir(), "ffmpeg_stderr.log")
 
 app = Flask(__name__)
 
@@ -64,6 +81,7 @@ def blank_stats():
         "fps": 0.0,
         "persons": 0,
         "connected": False,
+        "last_error": None,
         "frames": 0,
         "latency_ms": 0.0,
         "_last_frame_ts": 0.0,
@@ -85,6 +103,7 @@ class CameraState:
         self.processing_enabled = False
 
         self.steer_command = "NONE"
+        self.retry_event = threading.Event()
 
 
 cameras = {
@@ -125,6 +144,12 @@ rover = RoverState()
 rover_command_log = collections.deque(maxlen=50)
 rover_log_lock = threading.Lock()
 
+pi_link_lock = threading.Lock()
+pi_link = {"connected": False, "last_error": None, "ip": None, "checked_ts": 0.0}
+motor_status = {"connected": False, "last_error": None, "checked_ts": 0.0}
+pi_link_retry_event = threading.Event()
+PI_LINK_CHECK_INTERVAL_S = 3
+
 
 def log(msg):
     print(f"[viewer] {msg}", file=sys.stderr, flush=True)
@@ -148,7 +173,7 @@ def get_pi_ip(force_refresh=False):
     with _pi_ip_lock:
         if _pi_ip_cache is None or force_refresh:
             try:
-                resolved = socket.gethostbyname(PI_HOST)
+                resolved = socket.getaddrinfo(PI_HOST, None)[0][4][0]
                 _pi_ip_cache = resolved
                 log(f"resolved {PI_HOST} -> {resolved}")
             except OSError as e:
@@ -157,12 +182,18 @@ def get_pi_ip(force_refresh=False):
         return _pi_ip_cache
 
 
-def proxy_drive(direction):
+def _host_port(ip, port):
+    # bracket literal IPv6 addresses per RFC 3986 (bare ipv6:port is ambiguous)
+    return f"[{ip}]:{port}" if ":" in ip else f"{ip}:{port}"
+
+
+def proxy_drive(direction, seq=None):
     if direction not in ROVER_MOTOR_DIRECTIONS:
         return {"ok": False, "error": "unknown direction"}
     ip = get_pi_ip()
+    qs = f"?seq={seq}" if seq is not None else ""
     try:
-        url = f"http://{ip}:{ROVER_MOTOR_PORT}/drive/{direction}"
+        url = f"http://{_host_port(ip, ROVER_MOTOR_PORT)}/drive/{direction}{qs}"
         with urllib.request.urlopen(url, timeout=1.5) as resp:
             return json.loads(resp.read().decode())
     except Exception as e:
@@ -170,11 +201,47 @@ def proxy_drive(direction):
         if ip2 == ip:
             return {"ok": False, "error": str(e)}
         try:
-            url2 = f"http://{ip2}:{ROVER_MOTOR_PORT}/drive/{direction}"
+            url2 = f"http://{_host_port(ip2, ROVER_MOTOR_PORT)}/drive/{direction}{qs}"
             with urllib.request.urlopen(url2, timeout=1.5) as resp:
                 return json.loads(resp.read().decode())
         except Exception as e2:
             return {"ok": False, "error": str(e2)}
+
+
+def pi_link_monitor_loop():
+    while True:
+        ip = get_pi_ip(force_refresh=True)
+        try:
+            with socket.create_connection((ip, 22), timeout=2):
+                pass
+            with pi_link_lock:
+                pi_link["connected"] = True
+                pi_link["last_error"] = None
+                pi_link["ip"] = ip
+                pi_link["checked_ts"] = time.time()
+        except Exception as e:
+            with pi_link_lock:
+                pi_link["connected"] = False
+                pi_link["last_error"] = str(e)
+                pi_link["ip"] = ip
+                pi_link["checked_ts"] = time.time()
+
+        try:
+            url = f"http://{_host_port(ip, ROVER_MOTOR_PORT)}/ping"
+            with urllib.request.urlopen(url, timeout=1.5) as resp:
+                resp.read()
+            with pi_link_lock:
+                motor_status["connected"] = True
+                motor_status["last_error"] = None
+                motor_status["checked_ts"] = time.time()
+        except Exception as e:
+            with pi_link_lock:
+                motor_status["connected"] = False
+                motor_status["last_error"] = str(e)
+                motor_status["checked_ts"] = time.time()
+
+        pi_link_retry_event.clear()
+        pi_link_retry_event.wait(PI_LINK_CHECK_INTERVAL_S)
 
 
 def letterbox(frame, size):
@@ -457,6 +524,8 @@ def run_drone_session(cam, session, input_name):
         with cam.lock:
             cam.raw_stats["connected"] = True
             cam.processed_stats["connected"] = True
+            cam.raw_stats["last_error"] = None
+            cam.processed_stats["last_error"] = None
 
         raw_times, proc_times = [], []
         while True:
@@ -478,6 +547,9 @@ def run_drone_session(cam, session, input_name):
 
     except Exception as e:
         log(f"[{cam.name}] stream session error: {e}")
+        with cam.lock:
+            cam.raw_stats["last_error"] = str(e)
+            cam.processed_stats["last_error"] = str(e)
     finally:
         with cam.lock:
             cam.raw_stats["connected"] = False
@@ -511,8 +583,12 @@ def drone_capture_loop(session, input_name):
     backoff = 2
     while True:
         run_drone_session(cam, session, input_name)
-        time.sleep(backoff)
-        backoff = min(backoff * 1.5, 15)
+        cam.retry_event.clear()
+        if cam.retry_event.wait(backoff):
+            cam.retry_event.clear()
+            backoff = 2
+        else:
+            backoff = min(backoff * 1.5, 15)
 
 
 def open_pi_webcam_stream():
@@ -582,6 +658,8 @@ def run_webcam_session(cam, session, input_name):
         with cam.lock:
             cam.raw_stats["connected"] = True
             cam.processed_stats["connected"] = True
+            cam.raw_stats["last_error"] = None
+            cam.processed_stats["last_error"] = None
 
         raw_times, proc_times = [], []
         while True:
@@ -609,6 +687,9 @@ def run_webcam_session(cam, session, input_name):
 
     except Exception as e:
         log(f"[{cam.name}] stream session error: {e}")
+        with cam.lock:
+            cam.raw_stats["last_error"] = str(e)
+            cam.processed_stats["last_error"] = str(e)
     finally:
         with cam.lock:
             cam.raw_stats["connected"] = False
@@ -633,8 +714,12 @@ def webcam_capture_loop(session, input_name):
     backoff = 2
     while True:
         run_webcam_session(cam, session, input_name)
-        time.sleep(backoff)
-        backoff = min(backoff * 1.5, 15)
+        cam.retry_event.clear()
+        if cam.retry_event.wait(backoff):
+            cam.retry_event.clear()
+            backoff = 2
+        else:
+            backoff = min(backoff * 1.5, 15)
 
 
 def autonomous_drive_loop():
@@ -915,6 +1000,38 @@ def rover_telemetry():
     return jsonify(data)
 
 
+@app.route("/status")
+def connection_status():
+    with pi_link_lock:
+        pi_link_out = dict(pi_link)
+        motor_out = dict(motor_status)
+    drone_stats = cameras["drone"].raw_stats
+    webcam_stats = cameras["webcam"].raw_stats
+    with cameras["drone"].lock:
+        drone_out = {"connected": drone_stats["connected"], "last_error": drone_stats["last_error"]}
+    with cameras["webcam"].lock:
+        webcam_out = {"connected": webcam_stats["connected"], "last_error": webcam_stats["last_error"]}
+    return jsonify({
+        "pi_link": pi_link_out,
+        "motor": motor_out,
+        "drone": drone_out,
+        "webcam": webcam_out,
+    })
+
+
+@app.route("/retry/<name>")
+def retry_connection(name):
+    if name == "pi_link" or name == "motor":
+        pi_link_retry_event.set()
+    elif name == "drone":
+        cameras["drone"].retry_event.set()
+    elif name == "webcam":
+        cameras["webcam"].retry_event.set()
+    else:
+        return jsonify({"ok": False, "error": "unknown subsystem"}), 404
+    return jsonify({"ok": True})
+
+
 @app.route("/rover/drive/<direction>")
 def rover_drive(direction):
     with rover.lock:
@@ -922,7 +1039,9 @@ def rover_drive(direction):
             return jsonify({"ok": False, "error": "autonomous mode active"}), 409
     if direction not in ROVER_MOTOR_DIRECTIONS:
         return jsonify({"error": "unknown direction"}), 404
-    return jsonify(proxy_drive(direction))
+    seq_raw = request.args.get("seq")
+    seq = int(seq_raw) if seq_raw is not None and seq_raw.isdigit() else None
+    return jsonify(proxy_drive(direction, seq))
 
 
 @app.route("/rover/autonomous/<state>")
@@ -1011,6 +1130,19 @@ h4{margin:0 0 8px 0;font-size:12px;text-transform:uppercase;letter-spacing:.05em
 .toggle-btn{flex:1;padding:8px;text-align:center;border-radius:6px;border:1px solid #2a3542;background:#1a222e;
             color:#8fa3b8;font-size:12px;cursor:pointer;user-select:none}
 .toggle-btn.active{background:#1a3a2a;border-color:#3ddc84;color:#3ddc84}
+
+.status-card{margin-bottom:14px}
+.status-grid{display:flex;gap:10px;flex-wrap:wrap}
+.status-item{display:flex;align-items:center;gap:6px;background:#1a222e;border:1px solid #2a3542;
+             border-radius:6px;padding:6px 10px;font-size:11px}
+.status-dot{width:8px;height:8px;border-radius:50%;background:#5a6b78;flex-shrink:0}
+.status-dot.on{background:#3ddc84}
+.status-dot.off{background:#e0522d}
+.status-label{color:#d8e2ea;font-weight:bold}
+.status-err{color:#6b7d8a;max-width:170px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.status-retry{cursor:pointer;color:#4aa3ff;font-size:10px;padding:2px 6px;border:1px solid #2a3542;
+              border-radius:4px;background:#111823;user-select:none}
+.status-retry:hover{border-color:#4aa3ff}
 .mode-active{margin-top:8px;text-align:center;font-size:11px;font-weight:bold;letter-spacing:.05em;
              padding:4px;border-radius:5px;background:#1a3a2a;color:#3ddc84}
 .mode-active.auto{background:#3a2a1a;color:#e0a92d}
@@ -1023,6 +1155,27 @@ h4{margin:0 0 8px 0;font-size:12px;text-transform:uppercase;letter-spacing:.05em
 </style></head>
 <body>
 <h1>Pluto SAR &mdash; Mission Control</h1>
+<div class="card status-card">
+  <h4>Connection status</h4>
+  <div class="status-grid" id="status-grid">
+    <div class="status-item" id="status-pi_link">
+      <span class="status-dot"></span><span class="status-label">PI LINK</span>
+      <span class="status-err"></span><span class="status-retry" onclick="retryConn('pi_link')">retry</span>
+    </div>
+    <div class="status-item" id="status-motor">
+      <span class="status-dot"></span><span class="status-label">MOTOR</span>
+      <span class="status-err"></span><span class="status-retry" onclick="retryConn('motor')">retry</span>
+    </div>
+    <div class="status-item" id="status-drone">
+      <span class="status-dot"></span><span class="status-label">DRONE CAM</span>
+      <span class="status-err"></span><span class="status-retry" onclick="retryConn('drone')">retry</span>
+    </div>
+    <div class="status-item" id="status-webcam">
+      <span class="status-dot"></span><span class="status-label">WEBCAM</span>
+      <span class="status-err"></span><span class="status-retry" onclick="retryConn('webcam')">retry</span>
+    </div>
+  </div>
+</div>
 <div class="board">
 
   <div class="col">
@@ -1265,12 +1418,36 @@ async function pollLog() {
 async function logLoop() { await pollLog(); setTimeout(logLoop, 1000); }
 logLoop();
 
+function retryConn(name) { fetch('/retry/' + name).catch(() => {}); }
+
+async function pollStatus() {
+  try {
+    const r = await fetch('/status');
+    const d = await r.json();
+    for (const name of ['pi_link', 'motor', 'drone', 'webcam']) {
+      const item = document.getElementById('status-' + name);
+      if (!item) continue;
+      const info = d[name] || {};
+      const dot = item.querySelector('.status-dot');
+      const err = item.querySelector('.status-err');
+      dot.classList.toggle('on', !!info.connected);
+      dot.classList.toggle('off', !info.connected);
+      const msg = info.connected ? 'ok' : (info.last_error || 'not connected');
+      err.textContent = msg;
+      err.title = msg;
+    }
+  } catch (e) {}
+}
+async function statusLoop() { await pollStatus(); setTimeout(statusLoop, 1500); }
+statusLoop();
+
 const KEY_TO_DIR = {w: 'right', s: 'left', a: 'forward', d: 'backward'};
 const KEY_TO_LABEL = {w: 'front', s: 'back', a: 'left', d: 'right'};
 const heldKeys = [];
 let driveInterval = null;
+let driveSeq = 0;
 
-function sendDrive(dir) { fetch('/rover/drive/' + dir).catch(() => {}); }
+function sendDrive(dir) { fetch('/rover/drive/' + dir + '?seq=' + (++driveSeq)).catch(() => {}); }
 function updateKeyCaps() {
   for (const k of Object.keys(KEY_TO_DIR)) {
     const el = document.getElementById('key-' + k);
@@ -1368,5 +1545,6 @@ if __name__ == "__main__":
     threading.Thread(target=rover_capture_loop, daemon=True).start()
     threading.Thread(target=gas_reading_loop, daemon=True).start()
     threading.Thread(target=autonomous_drive_loop, daemon=True).start()
+    threading.Thread(target=pi_link_monitor_loop, daemon=True).start()
     threading.Thread(target=open_browser_when_ready, daemon=True).start()
     app.run(host="0.0.0.0", port=8091, threaded=True)
