@@ -1,0 +1,42 @@
+<!doctype html>
+<html><head><meta charset="utf-8">
+<style>
+  html,body{margin:0;padding:0;background:#ffffff;}
+  #stage{padding:40px 30px;}
+</style>
+</head>
+<body>
+<div id="stage">
+<pre class="mermaid">
+flowchart LR
+    A["<b>1&nbsp;·&nbsp;SURVEY</b><br/>Mothership flies the<br/>approved search route;<br/>on-device AI scans the<br/>down-facing feed"]
+    B["<b>2&nbsp;·&nbsp;CANDIDATE FLAGGED</b><br/>Detection event created:<br/>source image, aircraft<br/>pose, timestamp &mdash; sent<br/>to the GCS"]
+    C["<b>3&nbsp;·&nbsp;SCOUT INSPECTS</b><br/>Operator approves a closer<br/>look; a scout deploys for<br/>near-range aerial<br/>inspection"]
+    D["<b>4&nbsp;·&nbsp;OPERATOR VERIFIES</b><br/>Human reviews full-<br/>resolution imagery &mdash;<br/>confirms, rejects, or<br/>requests another view"]
+    E["<b>5&nbsp;·&nbsp;ROVER APPROACHES</b><br/>Confirmed finding becomes<br/>an approved ground<br/>inspection goal for<br/>the rover"]
+    F["<b>6&nbsp;·&nbsp;RESPONDER BRIEFED</b><br/>Source frames, location,<br/>route and decision history<br/>compiled into a<br/>responder brief"]
+
+    A --> B --> C --> D --> E --> F
+
+    classDef step fill:#0d1b3e,stroke:#0d1b3e,color:#ffffff,rx:10,ry:10
+    classDef last fill:#f5820d,stroke:#f5820d,color:#ffffff,rx:10,ry:10
+    class A,B,C,D,E step
+    class F last
+</pre>
+</div>
+<script type="module">
+  import mermaid from "https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.esm.min.mjs";
+  mermaid.initialize({
+    startOnLoad: true,
+    theme: "base",
+    themeVariables: {
+      fontFamily: "Poppins, Inter, Arial, sans-serif",
+      fontSize: "15.5px",
+      primaryTextColor: "#0d1b3e",
+      lineColor: "#8a94a6",
+      edgeLabelBackground:"#ffffff"
+    },
+    flowchart: { curve: "linear", nodeSpacing: 40, rankSpacing: 55, htmlLabels: true }
+  });
+</script>
+</body></html>

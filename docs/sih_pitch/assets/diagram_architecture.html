@@ -1,0 +1,49 @@
+<!doctype html>
+<html><head><meta charset="utf-8">
+<style>
+  html,body{margin:0;padding:0;background:#ffffff;}
+  #stage{padding:40px 30px;}
+</style>
+</head>
+<body>
+<div id="stage">
+<pre class="mermaid">
+flowchart TB
+    GCS["<b>GROUND CONTROL STATION</b><br/>Operator laptop &middot; unified mission map<br/>candidate review &middot; scout/rover takeover"]
+    M["<b>S500 MOTHERSHIP</b><br/>Pixhawk-class controller &middot; Raspberry&nbsp;Pi&nbsp;5 + AI&nbsp;HAT+2<br/>on-device detection &middot; application gateway to scouts"]
+    SA["<b>SCOUT A</b><br/>Camera, navigation, Wi-Fi<br/>closer aerial inspection"]
+    SB["<b>SCOUT B</b><br/>Camera, navigation, Wi-Fi<br/>closer aerial inspection"]
+    RV["<b>GROUND ROVER</b><br/>Lidar, encoders, IMU<br/>autonomous ground approach"]
+
+    GCS <-- "Primary video + telemetry&nbsp;&middot;&nbsp;Ruby&nbsp;FPV&nbsp;/&nbsp;OpenHD" --> M
+    GCS -- "ELRS pilot control&nbsp;&middot;&nbsp;direct to flight controller" --> M
+    M -- "LoRa backup&nbsp;&middot;&nbsp;heartbeats + candidate alerts, no video" --> GCS
+    M <-- "Dedicated local Wi-Fi&nbsp;&middot;&nbsp;goals, pose, video" --> SA
+    M <-- "Dedicated local Wi-Fi&nbsp;&middot;&nbsp;goals, pose, video" --> SB
+    GCS <-- "Direct, or relayed via mothership" --> RV
+
+    classDef gcs fill:#f5820d,stroke:#f5820d,color:#ffffff,rx:10,ry:10
+    classDef brain fill:#0d1b3e,stroke:#0d1b3e,color:#ffffff,rx:10,ry:10
+    classDef field fill:#eef1f8,stroke:#0d1b3e,stroke-width:1.5px,color:#0d1b3e,rx:10,ry:10
+    class GCS gcs
+    class M brain
+    class SA,SB,RV field
+
+    linkStyle default stroke:#8a94a6,stroke-width:1.6px,color:#3a4658,font-size:12.5px
+</pre>
+</div>
+<script type="module">
+  import mermaid from "https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.esm.min.mjs";
+  mermaid.initialize({
+    startOnLoad: true,
+    theme: "base",
+    themeVariables: {
+      fontFamily: "Poppins, Inter, Arial, sans-serif",
+      fontSize: "15px",
+      primaryTextColor: "#0d1b3e",
+      lineColor: "#8a94a6"
+    },
+    flowchart: { curve: "linear", nodeSpacing: 40, rankSpacing: 60, htmlLabels: true }
+  });
+</script>
+</body></html>
