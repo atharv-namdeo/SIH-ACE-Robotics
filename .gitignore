@@ -12,3 +12,10 @@ __pycache__/
 Thumbs.db
 strip_comments.py
 _strip_test/
+
+# PyInstaller output
+build/
+dist/
+# Unpublished paper drafts / patent disclosure: keep out of this PUBLIC repo until filed/published
+docs/PATENT_DISCLOSURE.*
+docs/RESEARCH_PAPER_*
